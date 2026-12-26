@@ -1,0 +1,6 @@
+﻿models/
+*.gguf
+*.exe
+*.o
+build/
+.vscode/
