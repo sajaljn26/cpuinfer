@@ -1,7 +1,9 @@
 ﻿#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <iomanip>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -33,8 +35,20 @@ int find_token(const std::vector<std::string>& vocab, const std::string& target)
     return 0;
 }
 
+struct LayerWeights {
+    std::vector<float> attn_norm_w, q_norm_w, k_norm_w, ffn_norm_w;
+    std::vector<uint8_t> wq, wk, wv, wo, w_gate, w_up, w_down;
+};
+
 int main(int argc, char** argv) {
+    using Clock = std::chrono::steady_clock;
+    auto ms_since = [](Clock::time_point start, Clock::time_point end) {
+        return std::chrono::duration<double, std::milli>(end - start).count();
+    };
+
     const std::string path = (argc > 1) ? argv[1] : "models/Qwen3-0.6B-Q8_0.gguf";
+    const bool cache_weights = (argc > 2 && std::string(argv[2]) == "--cache");
+
     GGUFFile gguf;
     if (!gguf.open(path)) {
         std::cerr << "Failed to open GGUF: " << path << "\n";
@@ -47,12 +61,12 @@ int main(int argc, char** argv) {
     constexpr int head_dim   = 128;
     constexpr int n_heads    = 16;
     constexpr int n_kv_heads = 8;
-    constexpr int q_dim      = n_heads * head_dim;     // 2048
-    constexpr int kv_dim     = n_kv_heads * head_dim;  // 1024
-    constexpr int kv_group   = n_heads / n_kv_heads;   // 2
+    constexpr int q_dim      = n_heads * head_dim;
+    constexpr int kv_dim     = n_kv_heads * head_dim;
+    constexpr int kv_group   = n_heads / n_kv_heads;
     constexpr int vocab_size = 151936;
-    constexpr int block_size = 4;                      // 4 tokens per physical KV block
-    constexpr int num_blocks = 8;                      // pool capacity = 32 tokens total
+    constexpr int block_size = 4;
+    constexpr int num_blocks = 8;
     constexpr float rms_eps  = 1e-6f;
     const float inv_sqrt_d   = 1.0f / std::sqrt(static_cast<float>(head_dim));
 
@@ -65,14 +79,32 @@ int main(int argc, char** argv) {
         find_token(gguf.vocab, sp + "is")
     };
 
-    std::cout << "Prompt tokens: ";
-    for (int id : prompt_ids) std::cout << "[" << id << ":\"" << gguf.vocab[id] << "\"] ";
-    std::cout << "\n";
-
     auto embd_w = gguf.read_q8_0("token_embd.weight", vocab_size, d_model);
     auto out_norm_w = gguf.read_f32("output_norm.weight", d_model);
 
-    // Paged KV Cache (O(1) free-list + BlockTable)
+    // Optional: preload all 28 layers into RAM (~639 MB total)
+    std::vector<LayerWeights> layers;
+    double load_ms = 0.0;
+    if (cache_weights) {
+        auto t0 = Clock::now();
+        layers.resize(n_layers);
+        for (int l = 0; l < n_layers; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            layers[l].attn_norm_w = gguf.read_f32(p + "attn_norm.weight", d_model);
+            layers[l].q_norm_w    = gguf.read_f32(p + "attn_q_norm.weight", head_dim);
+            layers[l].k_norm_w    = gguf.read_f32(p + "attn_k_norm.weight", head_dim);
+            layers[l].wq          = gguf.read_q8_0(p + "attn_q.weight", q_dim, d_model);
+            layers[l].wk          = gguf.read_q8_0(p + "attn_k.weight", kv_dim, d_model);
+            layers[l].wv          = gguf.read_q8_0(p + "attn_v.weight", kv_dim, d_model);
+            layers[l].wo          = gguf.read_q8_0(p + "attn_output.weight", d_model, q_dim);
+            layers[l].ffn_norm_w  = gguf.read_f32(p + "ffn_norm.weight", d_model);
+            layers[l].w_gate      = gguf.read_q8_0(p + "ffn_gate.weight", d_ff, d_model);
+            layers[l].w_up        = gguf.read_q8_0(p + "ffn_up.weight", d_ff, d_model);
+            layers[l].w_down      = gguf.read_q8_0(p + "ffn_down.weight", d_model, d_ff);
+        }
+        load_ms = ms_since(t0, Clock::now());
+    }
+
     PagedKVCache kv_cache(n_layers, kv_dim, block_size, num_blocks);
 
     std::vector<float> x(d_model), x_norm(d_model), q(q_dim), attn_ctx(q_dim), attn_out(d_model);
@@ -81,46 +113,64 @@ int main(int argc, char** argv) {
 
     const int n_prompt = static_cast<int>(prompt_ids.size());
     const int n_gen = 5;
+    const int total_tokens = n_prompt + n_gen;
     int token = prompt_ids[0];
 
-    std::cout << "\n=== Prefill + Decode (Paged KV Cache: block_size=" << block_size << ") ===\n";
-    for (int pos = 0; pos < n_prompt + n_gen; ++pos) {
+    auto t_start = Clock::now();
+    Clock::time_point t_first_token;
+    double decode_total_ms = 0.0;
+    int decode_steps = 0;
+
+    std::cout << "=== Mode: " << (cache_weights ? "RAM-Cached Weights" : "Disk-Streamed Baseline")
+              << " (block_size=" << block_size << ") ===\n";
+    if (cache_weights) {
+        std::cout << "  Weight preload time: " << std::fixed << std::setprecision(1) << load_ms << " ms\n";
+    }
+
+    for (int pos = 0; pos < total_tokens; ++pos) {
+        auto step_start = Clock::now();
         if (pos < n_prompt) token = prompt_ids[pos];
         kv_cache.ensure_slot(pos);
 
         dequantize_row_q8_0(x.data(), embd_w.data(), token, d_model);
 
         for (int l = 0; l < n_layers; ++l) {
-            const std::string p = "blk." + std::to_string(l) + ".";
-            auto attn_norm_w = gguf.read_f32(p + "attn_norm.weight", d_model);
-            auto q_norm_w    = gguf.read_f32(p + "attn_q_norm.weight", head_dim);
-            auto k_norm_w    = gguf.read_f32(p + "attn_k_norm.weight", head_dim);
-            auto wq          = gguf.read_q8_0(p + "attn_q.weight", q_dim, d_model);
-            auto wk          = gguf.read_q8_0(p + "attn_k.weight", kv_dim, d_model);
-            auto wv          = gguf.read_q8_0(p + "attn_v.weight", kv_dim, d_model);
-            auto wo          = gguf.read_q8_0(p + "attn_output.weight", d_model, q_dim);
+            LayerWeights tmp;
+            const LayerWeights* lw = nullptr;
+            if (cache_weights) {
+                lw = &layers[l];
+            } else {
+                const std::string p = "blk." + std::to_string(l) + ".";
+                tmp.attn_norm_w = gguf.read_f32(p + "attn_norm.weight", d_model);
+                tmp.q_norm_w    = gguf.read_f32(p + "attn_q_norm.weight", head_dim);
+                tmp.k_norm_w    = gguf.read_f32(p + "attn_k_norm.weight", head_dim);
+                tmp.wq          = gguf.read_q8_0(p + "attn_q.weight", q_dim, d_model);
+                tmp.wk          = gguf.read_q8_0(p + "attn_k.weight", kv_dim, d_model);
+                tmp.wv          = gguf.read_q8_0(p + "attn_v.weight", kv_dim, d_model);
+                tmp.wo          = gguf.read_q8_0(p + "attn_output.weight", d_model, q_dim);
+                tmp.ffn_norm_w  = gguf.read_f32(p + "ffn_norm.weight", d_model);
+                tmp.w_gate      = gguf.read_q8_0(p + "ffn_gate.weight", d_ff, d_model);
+                tmp.w_up        = gguf.read_q8_0(p + "ffn_up.weight", d_ff, d_model);
+                tmp.w_down      = gguf.read_q8_0(p + "ffn_down.weight", d_model, d_ff);
+                lw = &tmp;
+            }
 
-            auto ffn_norm_w  = gguf.read_f32(p + "ffn_norm.weight", d_model);
-            auto w_gate      = gguf.read_q8_0(p + "ffn_gate.weight", d_ff, d_model);
-            auto w_up        = gguf.read_q8_0(p + "ffn_up.weight", d_ff, d_model);
-            auto w_down      = gguf.read_q8_0(p + "ffn_down.weight", d_model, d_ff);
-
-            ops::rmsnorm(x_norm.data(), x.data(), attn_norm_w.data(), d_model, rms_eps);
+            ops::rmsnorm(x_norm.data(), x.data(), lw->attn_norm_w.data(), d_model, rms_eps);
             float* k_slot = kv_cache.k_ptr(l, pos);
             float* v_slot = kv_cache.v_ptr(l, pos);
 
-            ops::matvec_q8_0(q.data(), wq.data(), x_norm.data(), q_dim, d_model);
-            ops::matvec_q8_0(k_slot,   wk.data(), x_norm.data(), kv_dim, d_model);
-            ops::matvec_q8_0(v_slot,   wv.data(), x_norm.data(), kv_dim, d_model);
+            ops::matvec_q8_0(q.data(), lw->wq.data(), x_norm.data(), q_dim, d_model);
+            ops::matvec_q8_0(k_slot,   lw->wk.data(), x_norm.data(), kv_dim, d_model);
+            ops::matvec_q8_0(v_slot,   lw->wv.data(), x_norm.data(), kv_dim, d_model);
 
             for (int h = 0; h < n_heads; ++h) {
                 float* qh = q.data() + h * head_dim;
-                ops::rmsnorm(qh, qh, q_norm_w.data(), head_dim, rms_eps);
+                ops::rmsnorm(qh, qh, lw->q_norm_w.data(), head_dim, rms_eps);
                 ops::rope(qh, head_dim, pos, gguf.rope_freq_base);
             }
             for (int h = 0; h < n_kv_heads; ++h) {
                 float* kh = k_slot + h * head_dim;
-                ops::rmsnorm(kh, kh, k_norm_w.data(), head_dim, rms_eps);
+                ops::rmsnorm(kh, kh, lw->k_norm_w.data(), head_dim, rms_eps);
                 ops::rope(kh, head_dim, pos, gguf.rope_freq_base);
             }
 
@@ -144,14 +194,14 @@ int main(int argc, char** argv) {
                 }
             }
 
-            ops::matvec_q8_0(attn_out.data(), wo.data(), attn_ctx.data(), d_model, q_dim);
+            ops::matvec_q8_0(attn_out.data(), lw->wo.data(), attn_ctx.data(), d_model, q_dim);
             for (int i = 0; i < d_model; ++i) x[i] += attn_out[i];
 
-            ops::rmsnorm(x_norm.data(), x.data(), ffn_norm_w.data(), d_model, rms_eps);
-            ops::matvec_q8_0(gate.data(), w_gate.data(), x_norm.data(), d_ff, d_model);
-            ops::matvec_q8_0(up.data(),   w_up.data(),   x_norm.data(), d_ff, d_model);
+            ops::rmsnorm(x_norm.data(), x.data(), lw->ffn_norm_w.data(), d_model, rms_eps);
+            ops::matvec_q8_0(gate.data(), lw->w_gate.data(), x_norm.data(), d_ff, d_model);
+            ops::matvec_q8_0(up.data(),   lw->w_up.data(),   x_norm.data(), d_ff, d_model);
             for (int i = 0; i < d_ff; ++i) hidden[i] = ops::silu(gate[i]) * up[i];
-            ops::matvec_q8_0(ffn_out.data(), w_down.data(), hidden.data(), d_model, d_ff);
+            ops::matvec_q8_0(ffn_out.data(), lw->w_down.data(), hidden.data(), d_model, d_ff);
             for (int i = 0; i < d_model; ++i) x[i] += ffn_out[i];
         }
 
@@ -167,6 +217,15 @@ int main(int argc, char** argv) {
                     best_id = i;
                 }
             }
+
+            auto step_end = Clock::now();
+            if (pos == n_prompt - 1) {
+                t_first_token = step_end;
+            } else {
+                decode_total_ms += ms_since(step_start, step_end);
+                decode_steps++;
+            }
+
             std::cout << "  pos=" << pos << " -> id=" << best_id
                       << "  logit=" << best_logit << "  token=\"" << gguf.vocab[best_id] << "\""
                       << "  [blocks=" << kv_cache.block_table().size()
@@ -175,8 +234,20 @@ int main(int argc, char** argv) {
         }
     }
 
-    std::cout << "\nFinal BlockTable: ";
-    for (int b : kv_cache.block_table()) std::cout << b << " ";
-    std::cout << "\n";
+    const double ttft_ms = ms_since(t_start, t_first_token);
+    const double tpot_ms = (decode_steps > 0) ? (decode_total_ms / decode_steps) : 0.0;
+    const double tok_per_sec = (tpot_ms > 0.0) ? (1000.0 / tpot_ms) : 0.0;
+    const int used_blocks = static_cast<int>(kv_cache.block_table().size());
+    const int allocated_slots = used_blocks * block_size;
+    const int wasted_slots = allocated_slots - total_tokens;
+
+    std::cout << std::fixed << std::setprecision(2)
+              << "\n=== Benchmark Summary ===\n"
+              << "  TTFT (prefill, 5 tokens): " << ttft_ms << " ms\n"
+              << "  TPOT (avg decode step):   " << tpot_ms << " ms/tok\n"
+              << "  Decode throughput:        " << tok_per_sec << " tok/s\n"
+              << "  KV blocks used:           " << used_blocks << " / " << num_blocks << "\n"
+              << "  KV slot utilization:      " << total_tokens << " / " << allocated_slots
+              << " (wasted: " << wasted_slots << " slots)\n";
     return 0;
 }
